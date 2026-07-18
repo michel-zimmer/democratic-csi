@@ -49,6 +49,10 @@ class ControllerZfsGenericDriver extends ControllerZfsBaseDriver {
       }
       options.idempotent = true;
       options.sudo = _.get(this.options, "zfs.cli.sudoEnabled", false);
+      // Escalate only these zfs subcommands via the configured sudo path (which
+      // may point at a validating guard). Lets an unprivileged, `zfs allow`-
+      // delegated user escalate just the ops that need root (mount/share/...).
+      options.sudoCommands = _.get(this.options, "zfs.cli.sudoCommands", []);
       if (typeof this.setZetabyteCustomOptions === "function") {
         await this.setZetabyteCustomOptions(options);
       }
@@ -631,19 +635,33 @@ save_config filename=${this.options.nvmeof.shareStrategySpdkCli.configPath}
       case "zfs-generic-nfs":
         switch (this.options.nfs.shareStrategy) {
           case "setDatasetProperties":
-            for (let key of ["share", "sharenfs"]) {
-              if (
-                this.options.nfs.shareStrategySetDatasetProperties.properties[
-                  key
-                ]
-              ) {
-                try {
-                  await zb.zfs.inherit(datasetName, key);
-                } catch (err) {
-                  if (err.toString().includes("dataset does not exist")) {
-                    // do nothing
-                  } else {
-                    throw err;
+            if (this.zfsMountShareManaged()) {
+              // Delegation model: unshare (unexport) via the escalated path. The
+              // sharenfs property is removed when the dataset is destroyed, so we
+              // skip the inherit (which would try to unshare again as the
+              // unprivileged user).
+              try {
+                await zb.zfs.unshare(datasetName, { idempotent: true });
+              } catch (err) {
+                if (!err.toString().includes("dataset does not exist")) {
+                  throw err;
+                }
+              }
+            } else {
+              for (let key of ["share", "sharenfs"]) {
+                if (
+                  this.options.nfs.shareStrategySetDatasetProperties.properties[
+                    key
+                  ]
+                ) {
+                  try {
+                    await zb.zfs.inherit(datasetName, key);
+                  } catch (err) {
+                    if (err.toString().includes("dataset does not exist")) {
+                      // do nothing
+                    } else {
+                      throw err;
+                    }
                   }
                 }
               }

@@ -172,6 +172,24 @@ class ControllerZfsBaseDriver extends CsiBaseDriver {
     return zb.options.paths.sudo || "/usr/bin/sudo";
   }
 
+  /**
+   * List of zfs subcommands that should be escalated via the configured sudo
+   * path (e.g. a validating guard). Empty by default.
+   */
+  getZfsSudoCommands() {
+    return _.get(this.options, "zfs.cli.sudoCommands", []) || [];
+  }
+
+  /**
+   * When mount is escalated, the driver cannot rely on zfs auto-mounting
+   * datasets as the (unprivileged, delegated) ssh user. Instead it creates
+   * datasets without mounting, then mounts/shares them explicitly via the
+   * escalated path. Enables the issue #567 least-privilege delegation model.
+   */
+  zfsMountShareManaged() {
+    return this.getZfsSudoCommands().includes("mount");
+  }
+
   getDatasetParentName() {
     let datasetParentName = this.options.zfs.datasetParentName;
     datasetParentName = datasetParentName.replace(/\/$/, "");
@@ -893,6 +911,14 @@ class ControllerZfsBaseDriver extends CsiBaseDriver {
         driverOptions.instance_id;
     }
 
+    // In the delegation model (mount escalated), prevent zfs from auto-mounting
+    // datasets at creation time (which needs root even with `zfs allow mount`);
+    // they are mounted explicitly via the escalated path afterwards. Applied to
+    // all creation paths (create/clone) since they share volumeProperties.
+    if (driverZfsResourceType == "filesystem" && this.zfsMountShareManaged()) {
+      volumeProperties["canmount"] = "noauto";
+    }
+
     // TODO: also set access_mode as property?
     // TODO: also set fsType as property?
 
@@ -1155,9 +1181,25 @@ class ControllerZfsBaseDriver extends CsiBaseDriver {
     let setProps = false;
     let properties = {};
     let volume_context = {};
+    let createShareHandled = false;
 
     switch (driverZfsResourceType) {
       case "filesystem":
+        // Delegation model: the dataset was created unmounted (canmount=noauto).
+        // Set the share property while still unmounted (so it does not trigger
+        // an export as the unprivileged user), then mount + share explicitly via
+        // the escalated path. Ordering matters: set-share (unmounted) -> mount ->
+        // share -> permissions (which need the mount to exist).
+        if (this.zfsMountShareManaged()) {
+          volume_context = await this.createShare(call, datasetName);
+          createShareHandled = true;
+
+          await zb.zfs.mount(datasetName, { idempotent: true });
+          // restore default so the dataset re-mounts on server reboot
+          await zb.zfs.set(datasetName, { canmount: "on" });
+          await zb.zfs.share(datasetName, { idempotent: true });
+        }
+
         // set quota
         if (driverOptions.zfs.datasetEnableQuotas) {
           setProps = true;
@@ -1292,7 +1334,9 @@ class ControllerZfsBaseDriver extends CsiBaseDriver {
         break;
     }
 
-    volume_context = await this.createShare(call, datasetName);
+    if (!createShareHandled) {
+      volume_context = await this.createShare(call, datasetName);
+    }
     await zb.zfs.set(datasetName, {
       [SHARE_VOLUME_CONTEXT_PROPERTY_NAME]: JSON.stringify(volume_context),
     });
@@ -1466,6 +1510,13 @@ class ControllerZfsBaseDriver extends CsiBaseDriver {
         grpc.status.FAILED_PRECONDITION,
         "filesystem has dependent snapshots"
       );
+    }
+
+    // Delegation model: unmount explicitly via the escalated path before
+    // destroy, since destroying a mounted dataset would otherwise require root.
+    // Kept flag-free so the sudoers contract is a stable `zfs unmount <dataset>`.
+    if (this.zfsMountShareManaged()) {
+      await zb.zfs.unmount(datasetName, { idempotent: true });
     }
 
     // NOTE: -f does NOT allow deletes if dependent filesets exist
@@ -2533,12 +2584,18 @@ class ControllerZfsBaseDriver extends CsiBaseDriver {
     if (detachedSnapshot) {
       let containerDataset =
         zb.helpers.extractParentDatasetName(fullSnapshotName);
-      try {
-        await this.removeSnapshotsFromDatatset(containerDataset);
-        await zb.zfs.destroy(containerDataset);
-      } catch (err) {
-        if (!err.toString().includes("filesystem has children")) {
-          throw err;
+      // Never destroy the configured (typically pre-provisioned) parent dataset
+      // itself — only intermediate per-volume containers. Besides being correct
+      // generally, in the delegation model the parent is root-owned/mounted and
+      // destroying it would require root.
+      if (containerDataset != this.getDetachedSnapshotParentDatasetName()) {
+        try {
+          await this.removeSnapshotsFromDatatset(containerDataset);
+          await zb.zfs.destroy(containerDataset);
+        } catch (err) {
+          if (!err.toString().includes("filesystem has children")) {
+            throw err;
+          }
         }
       }
     }

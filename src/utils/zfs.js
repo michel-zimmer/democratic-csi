@@ -954,6 +954,159 @@ class Zetabyte {
       },
 
       /**
+       * zfs mount [-Oflv] [-o opts] -a | filesystem
+       *
+       * @param {*} dataset
+       * @param {*} options
+       */
+      mount: function (dataset, options = {}) {
+        return new Promise((resolve, reject) => {
+          const idempotent =
+            "idempotent" in options
+              ? options.idempotent
+              : "idempotent" in zb.options
+              ? zb.options.idempotent
+              : false;
+
+          let args = ["mount"];
+          if (options.all) args.push("-a");
+          if (options.overlay) args.push("-O");
+          if (options.force) args.push("-f");
+          if (options.options) args = args.concat(["-o", options.options]);
+          if (dataset) args.push(dataset);
+
+          zb.exec(
+            zb.options.paths.zfs,
+            args,
+            { timeout: zb.options.timeout },
+            function (error, stdout, stderr) {
+              if (
+                error &&
+                !(idempotent && stderr.includes("already mounted"))
+              )
+                return reject(zb.helpers.zfsError(error, stderr));
+              return resolve(stdout);
+            }
+          );
+        });
+      },
+
+      /**
+       * zfs unmount [-fu] -a | filesystem|mountpoint
+       *
+       * @param {*} dataset
+       * @param {*} options
+       */
+      unmount: function (dataset, options = {}) {
+        return new Promise((resolve, reject) => {
+          const idempotent =
+            "idempotent" in options
+              ? options.idempotent
+              : "idempotent" in zb.options
+              ? zb.options.idempotent
+              : false;
+
+          let args = ["unmount"];
+          if (options.all) args.push("-a");
+          if (options.force) args.push("-f");
+          if (dataset) args.push(dataset);
+
+          zb.exec(
+            zb.options.paths.zfs,
+            args,
+            { timeout: zb.options.timeout },
+            function (error, stdout, stderr) {
+              if (
+                error &&
+                !(
+                  idempotent &&
+                  (stderr.includes("not currently mounted") ||
+                    stderr.includes("not a mountpoint") ||
+                    stderr.includes("dataset does not exist"))
+                )
+              )
+                return reject(zb.helpers.zfsError(error, stderr));
+              return resolve(stdout);
+            }
+          );
+        });
+      },
+
+      /**
+       * zfs share -a | filesystem
+       *
+       * @param {*} dataset
+       * @param {*} options
+       */
+      share: function (dataset, options = {}) {
+        return new Promise((resolve, reject) => {
+          const idempotent =
+            "idempotent" in options
+              ? options.idempotent
+              : "idempotent" in zb.options
+              ? zb.options.idempotent
+              : false;
+
+          let args = ["share"];
+          if (options.all) args.push("-a");
+          if (dataset) args.push(dataset);
+
+          zb.exec(
+            zb.options.paths.zfs,
+            args,
+            { timeout: zb.options.timeout },
+            function (error, stdout, stderr) {
+              if (
+                error &&
+                !(idempotent && stderr.includes("already shared"))
+              )
+                return reject(zb.helpers.zfsError(error, stderr));
+              return resolve(stdout);
+            }
+          );
+        });
+      },
+
+      /**
+       * zfs unshare -a | filesystem|mountpoint
+       *
+       * @param {*} dataset
+       * @param {*} options
+       */
+      unshare: function (dataset, options = {}) {
+        return new Promise((resolve, reject) => {
+          const idempotent =
+            "idempotent" in options
+              ? options.idempotent
+              : "idempotent" in zb.options
+              ? zb.options.idempotent
+              : false;
+
+          let args = ["unshare"];
+          if (options.all) args.push("-a");
+          if (dataset) args.push(dataset);
+
+          zb.exec(
+            zb.options.paths.zfs,
+            args,
+            { timeout: zb.options.timeout },
+            function (error, stdout, stderr) {
+              if (
+                error &&
+                !(
+                  idempotent &&
+                  (stderr.includes("not currently shared") ||
+                    stderr.includes("not shared"))
+                )
+              )
+                return reject(zb.helpers.zfsError(error, stderr));
+              return resolve(stdout);
+            }
+          );
+        });
+      },
+
+      /**
        * zfs destroy [-fnpRrv] filesystem|volume
        * zfs destroy [-dnpRrv] snapshot[%snapname][,...]
        * zfs destroy filesystem|volume#bookmark
@@ -1552,6 +1705,10 @@ class Zetabyte {
         break;
     }
 
+    // capture the zfs/zpool subcommand (args[0]) before we mutate args below,
+    // so per-subcommand sudo escalation can key off it.
+    const subcommand = Array.isArray(args) ? args[0] : undefined;
+
     if (zb.options.chroot) {
       args = args || [];
       args.unshift(command);
@@ -1560,6 +1717,13 @@ class Zetabyte {
     }
 
     let use_sudo = zb.options.sudo;
+    // Escalate only specific subcommands (e.g. mount/share/unshare/unmount) via
+    // the configured sudo path, leaving the rest to run unprivileged. This lets
+    // the driver connect as an unprivileged user with `zfs allow` delegation and
+    // only escalate the operations that genuinely require root on Linux.
+    if (!use_sudo && Array.isArray(zb.options.sudoCommands) && subcommand) {
+      use_sudo = zb.options.sudoCommands.includes(subcommand);
+    }
     if (options && options.hasOwnProperty("sudo")) {
       use_sudo = options.sudo;
     }
